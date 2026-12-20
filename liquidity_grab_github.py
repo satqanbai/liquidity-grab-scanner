@@ -1,6 +1,6 @@
-"""Liquidity Grab / Swing Failure Pattern (SFP) scanner - Binance Spot.
+"""Liquidity Grab / Swing Failure Pattern (SFP) scanner - Kucoin Spot.
 Alert-only: does not place trades.
-Scans the top USDT-quoted Binance Spot markets by 24h quote volume on 1h
+Scans the top USDT-quoted Kucoin Spot markets by 24h quote volume on 1h
 closed candles. This is an independent approximation, not the protected
 TradingView indicator source.
 """
@@ -123,7 +123,7 @@ def find_latest_sfp(candles, strength):
 
 
 def make_exchange():
-    exchange = ccxt.binance({
+    exchange = ccxt.kucoin({
         "enableRateLimit": True,
         "timeout": 20000,
         "options": {"defaultType": "spot", "adjustForTimeDifference": True},
@@ -161,7 +161,7 @@ def main():
     sent = load_sent()
     symbols = get_top_usdt_spot(exchange)
     print(
-        f"Binance SPOT scan: {TIMEFRAME}; top {SCAN_TOP_N} USDT spot pairs. "
+        f"Kucoin SPOT scan: {TIMEFRAME}; top {SCAN_TOP_N} USDT spot pairs. "
         f"Eligible markets: {len(symbols)}"
     )
     print("Signals only; no orders are placed.")
@@ -187,7 +187,7 @@ def main():
 
             message = (
                 f"{signal['emoji']} LIQUIDITY GRAB / X SIGNAL\n\n"
-                f"Market: Binance Spot\n"
+                f"Market: Kucoin Spot\n"
                 f"Symbol: {symbol}\n"
                 f"Timeframe: {TIMEFRAME}\n"
                 f"Signal: {signal['type']}\n"
