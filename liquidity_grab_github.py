@@ -32,6 +32,45 @@ def save_state(state):
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
+def get_common_markets(okx, binance):
+    print("Loading OKX markets...")
+    okx.load_markets()
+
+    print("Loading Binance Futures markets...")
+    binance.load_markets()
+
+    okx_symbols = {
+        m["base"]
+        for m in okx.markets.values()
+        if m.get("active")
+        and m.get("swap")
+        and m.get("linear")
+        and m.get("quote") == "USDT"
+        and m.get("settle") == "USDT"
+    }
+
+    binance_symbols = {
+        m["base"]
+        for m in binance.markets.values()
+        if m.get("active")
+        and m.get("swap")
+        and m.get("linear")
+        and m.get("quote") == "USDT"
+        and m.get("settle") == "USDT"
+    }
+
+    common = okx_symbols.intersection(binance_symbols)
+
+    if not common:
+        raise RuntimeError("No common USDT perpetual markets found.")
+
+    print(f"OKX USDT swaps: {len(okx_symbols)}")
+    print(f"Binance USDT futures: {len(binance_symbols)}")
+    print(f"Common markets: {len(common)}")
+
+    return common
+
+
 def find_signal(candles):
     data = candles[:-1]
 
@@ -80,12 +119,10 @@ def find_signal(candles):
 
 def make_chart(symbol, candles, signal):
     rows = candles[-45:]
-
     fig, ax = plt.subplots(figsize=(12, 6))
 
     for i, c in enumerate(rows):
         o, h, l, close = c[1], c[2], c[3], c[4]
-
         color = "#168a55" if close >= o else "#d64b4b"
 
         ax.plot([i, i], [l, h], color=color, linewidth=1)
@@ -111,15 +148,11 @@ def make_chart(symbol, candles, signal):
         label="Swept pivot level"
     )
 
-    ax.set_title(
-        f"OKX Futures | {symbol} | {TIMEFRAME} | {signal['side']}"
-    )
-
+    ax.set_title(f"OKX Futures | {symbol} | {TIMEFRAME} | {signal['side']}")
     ax.set_ylabel("Price")
     ax.set_xlabel("Recent closed candles")
     ax.grid(alpha=0.2)
     ax.legend()
-
     fig.tight_layout()
 
     path = "/tmp/okx_sfp_chart.png"
@@ -131,15 +164,14 @@ def make_chart(symbol, candles, signal):
 
 def send_alert(symbol, signal, chart_path):
     candle = signal["candle"]
-    close_price = candle[4]
 
     caption = (
-        f"OKX FUTURES SFP ALERT\n"
+        f"OKX + BINANCE COMMON FUTURES\n"
         f"Symbol: {symbol}\n"
         f"Timeframe: {TIMEFRAME}\n"
         f"Signal: {signal['side']}\n"
         f"Swept level: {signal['level']}\n"
-        f"Closed candle price: {close_price}\n"
+        f"OKX closed price: {candle[4]}\n"
         f"Alert only — no order placed."
     )
 
@@ -152,43 +184,43 @@ def send_alert(symbol, signal, chart_path):
     with open(chart_path, "rb") as photo:
         response = requests.post(
             url,
-            data={
-                "chat_id": CHAT_ID,
-                "caption": caption
-            },
+            data={"chat_id": CHAT_ID, "caption": caption},
             files={"photo": photo},
             timeout=30
         )
 
     response.raise_for_status()
 
-    result = response.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram API error: {result}")
+    if not response.json().get("ok"):
+        raise RuntimeError("Telegram API error")
 
 
 def main():
-    print("Connecting to OKX public swap markets...")
+    print("Starting OKX + Binance Futures scanner...")
 
-    exchange = ccxt.okx({
+    okx = ccxt.okx({
         "enableRateLimit": True,
         "options": {"defaultType": "swap"}
     })
 
-    exchange.load_markets()
+    binance = ccxt.binanceusdm({
+        "enableRateLimit": True
+    })
+
+    common = get_common_markets(okx, binance)
 
     markets = [
-        market for market in exchange.markets.values()
-        if market.get("active")
-        and market.get("swap")
-        and market.get("linear")
-        and market.get("quote") == "USDT"
-        and market.get("settle") == "USDT"
+        m for m in okx.markets.values()
+        if m.get("base") in common
+        and m.get("active")
+        and m.get("swap")
+        and m.get("linear")
+        and m.get("quote") == "USDT"
+        and m.get("settle") == "USDT"
     ]
 
     try:
-        tickers = exchange.fetch_tickers()
+        tickers = okx.fetch_tickers()
 
         markets.sort(
             key=lambda m: float(
@@ -196,13 +228,12 @@ def main():
             ),
             reverse=True
         )
-
     except Exception as exc:
         print(f"Volume sorting unavailable: {exc}")
 
     markets = markets[:TOP_MARKETS]
 
-    print(f"OKX connected. Scanning {len(markets)} markets.")
+    print(f"Scanning {len(markets)} common markets.")
 
     state = load_state()
     errors = 0
@@ -212,7 +243,7 @@ def main():
         symbol = market["symbol"]
 
         try:
-            candles = exchange.fetch_ohlcv(
+            candles = okx.fetch_ohlcv(
                 symbol,
                 timeframe=TIMEFRAME,
                 limit=CANDLE_LIMIT
@@ -222,32 +253,23 @@ def main():
 
             if signal:
                 candle_time = int(signal["candle"][0])
-
-                key = (
-                    f"{symbol}|{TIMEFRAME}|"
-                    f"{signal['side']}|{candle_time}"
-                )
+                key = f"{symbol}|{TIMEFRAME}|{signal['side']}|{candle_time}"
 
                 if not state.get(key):
                     chart = make_chart(symbol, candles, signal)
-
                     send_alert(symbol, signal, chart)
 
                     state[key] = True
                     save_state(state)
 
                     alerts += 1
-
                     print(f"ALERT: {symbol} {signal['side']}")
 
                 else:
                     print(f"{symbol}: duplicate skipped")
 
             else:
-                print(
-                    f"{index}/{len(markets)} "
-                    f"{symbol}: no signal"
-                )
+                print(f"{index}/{len(markets)} {symbol}: no signal")
 
         except Exception as exc:
             errors += 1
@@ -256,7 +278,7 @@ def main():
         time.sleep(0.15)
 
     print(
-        f"Scan finished. Markets={len(markets)}, "
+        f"Finished. Markets={len(markets)}, "
         f"alerts={alerts}, errors={errors}"
     )
 
