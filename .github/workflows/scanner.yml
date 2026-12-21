@@ -1,5 +1,4 @@
-
-name: Liquidity Grab Scanner
+name: Binance Futures SFP Scanner
 
 on:
   workflow_dispatch:
@@ -9,37 +8,35 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: liquidity-grab-scanner
-  cancel-in-progress: false
-
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install ccxt requests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ccxt requests matplotlib
 
-      - name: Run Binance Spot scanner
+      - name: Run Binance Futures scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python liquidity_grab_github.py
 
-      - name: Save sent-signal state
+      - name: Save signal state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add liquidity_grab_sent.json
-          git diff --cached --quiet || git commit -m "Update scanner signal state"
+          git diff --cached --quiet || git commit -m "Update signal state"
           git push
