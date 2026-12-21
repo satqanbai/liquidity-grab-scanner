@@ -1,256 +1,264 @@
-"""Liquidity Grab / Swing Failure Pattern (SFP) scanner - Binance USDT-M Futures.
-Alert-only: does not place trades.
-Scans the top USDT-quoted Binance USDT-M perpetual Futures markets by 24h quote volume on 1h
-closed candles. This is an independent approximation, not the protected
-TradingView indicator source.
-"""
 
 import os
 import json
+import time
 from pathlib import Path
-from datetime import datetime, timezone
 
 import ccxt
-import io
+import requests
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 
-# ---------------- CONFIG ----------------
 TIMEFRAME = "1h"
-SWING_LENGTH = 5
-SCAN_TOP_N = 200
-OHLCV_LIMIT = 100
-MIN_24H_QUOTE_VOLUME = 1_000_000
+CANDLE_LIMIT = 100
+PIVOT_STRENGTH = 5
+TOP_MARKETS = 300
+STATE_FILE = Path("okx_sfp_sent.json")
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-STATE_FILE = Path("liquidity_grab_sent.json")
-# ----------------------------------------
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 
-def utc_text(timestamp_ms):
-    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).strftime(
-        "%Y-%m-%d %H:%M UTC"
-    )
-
-
-def load_sent():
+def load_state():
     try:
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
 
-def save_sent(state):
+def save_state(state):
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
-def telegram_send(message):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID GitHub secret")
+def find_signal(candles):
+    data = candles[:-1]
 
-    import requests
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    response = requests.post(
-        url,
-        data={"chat_id": TELEGRAM_CHAT_ID, "text": message},
-        timeout=20,
-    )
-    response.raise_for_status()
-    result = response.json()
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram API error: {result}")
-
-
-
-def telegram_send_photo(exchange, symbol, candles, signal, caption):
-    """Send a simple candlestick chart with swept level and signal marker."""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        raise RuntimeError("Missing Telegram secrets")
-    data = candles[-45:]
-    fig, ax = plt.subplots(figsize=(10, 5.5))
-    for i, candle in enumerate(data):
-        _, op, hi, lo, cl, _ = candle
-        color = "#16a34a" if cl >= op else "#dc2626"
-        ax.vlines(i, lo, hi, color=color, linewidth=1.2)
-        bottom, height = min(op, cl), abs(cl-op)
-        ax.add_patch(plt.Rectangle((i-0.28, bottom), 0.56, max(height, (hi-lo)*0.008),
-                                   facecolor=color, edgecolor=color, linewidth=0.8))
-    level = signal["level"]
-    ax.axhline(level, color="#f59e0b", linestyle="--", linewidth=1.5, label="Swept swing level")
-    ax.scatter([len(data)-1], [signal["price"]], color="#2563eb", marker="X", s=90, zorder=5, label="Signal candle")
-    ax.set_title(f"Binance Futures | {symbol} | {TIMEFRAME} | {signal['type']}")
-    ax.set_ylabel("Price")
-    ax.grid(alpha=0.2)
-    ax.legend(loc="best")
-    fig.tight_layout()
-    image_bytes = io.BytesIO()
-    fig.savefig(image_bytes, format="png", dpi=140)
-    plt.close(fig)
-    image_bytes.seek(0)
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
-    import requests
-    response = requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000]},
-                            files={"photo": ("signal_chart.png", image_bytes, "image/png")}, timeout=35)
-    response.raise_for_status()
-    result = response.json()
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram API error: {result}")
-
-def is_pivot_high(candles, index, strength):
-    if index - strength < 0 or index + strength >= len(candles):
-        return False
-    price = candles[index][2]
-    left = [candles[j][2] for j in range(index - strength, index)]
-    right = [candles[j][2] for j in range(index + 1, index + strength + 1)]
-    return price > max(left) and price >= max(right)
-
-
-def is_pivot_low(candles, index, strength):
-    if index - strength < 0 or index + strength >= len(candles):
-        return False
-    price = candles[index][3]
-    left = [candles[j][3] for j in range(index - strength, index)]
-    right = [candles[j][3] for j in range(index + 1, index + strength + 1)]
-    return price < min(left) and price <= min(right)
-
-
-def find_latest_sfp(candles, strength):
-    if len(candles) < strength * 2 + 10:
+    if len(data) < PIVOT_STRENGTH * 2 + 10:
         return None
 
-    signal_index = len(candles) - 1
-    signal_candle = candles[signal_index]
-    last_confirmable_pivot = signal_index - strength - 1
-    latest_high = None
-    latest_low = None
+    signal_candle = data[-1]
+    history = data[:-1]
 
-    for i in range(strength, last_confirmable_pivot + 1):
-        if is_pivot_high(candles, i, strength):
-            latest_high = (i, candles[i][2])
-        if is_pivot_low(candles, i, strength):
-            latest_low = (i, candles[i][3])
+    pivot_high = None
+    pivot_low = None
 
-    _, _, high, low, close, _ = signal_candle
+    for i in range(PIVOT_STRENGTH, len(history) - PIVOT_STRENGTH):
+        left = history[i-PIVOT_STRENGTH:i]
+        right = history[i+1:i+1+PIVOT_STRENGTH]
 
-    if latest_high is not None:
-        pivot_i, swing_high = latest_high
-        if high > swing_high and close < swing_high:
-            return {
-                "type": "BEARISH SFP / UPPER SWEEP",
-                "emoji": "🔴",
-                "level": swing_high,
-                "price": close,
-                "pivot_time": candles[pivot_i][0],
-                "candle_time": signal_candle[0],
-            }
+        h = history[i][2]
+        l = history[i][3]
 
-    if latest_low is not None:
-        pivot_i, swing_low = latest_low
-        if low < swing_low and close > swing_low:
-            return {
-                "type": "BULLISH SFP / LOWER SWEEP",
-                "emoji": "🟢",
-                "level": swing_low,
-                "price": close,
-                "pivot_time": candles[pivot_i][0],
-                "candle_time": signal_candle[0],
-            }
+        if h > max(x[2] for x in left + right):
+            pivot_high = h
+
+        if l < min(x[3] for x in left + right):
+            pivot_low = l
+
+    high = signal_candle[2]
+    low = signal_candle[3]
+    close = signal_candle[4]
+
+    if pivot_high is not None and high > pivot_high and close < pivot_high:
+        return {
+            "side": "BEARISH SFP",
+            "level": pivot_high,
+            "candle": signal_candle
+        }
+
+    if pivot_low is not None and low < pivot_low and close > pivot_low:
+        return {
+            "side": "BULLISH SFP",
+            "level": pivot_low,
+            "candle": signal_candle
+        }
 
     return None
 
 
-def make_exchange():
-    exchange = ccxt.binance({
-        "enableRateLimit": True,
-        "timeout": 20000,
-        "options": {"defaultType": "future", "adjustForTimeDifference": True},
-    })
-    exchange.load_markets()
-    return exchange
+def make_chart(symbol, candles, signal):
+    rows = candles[-45:]
+
+    fig, ax = plt.subplots(figsize=(12, 6))
+
+    for i, c in enumerate(rows):
+        o, h, l, close = c[1], c[2], c[3], c[4]
+
+        color = "#168a55" if close >= o else "#d64b4b"
+
+        ax.plot([i, i], [l, h], color=color, linewidth=1)
+
+        body_low = min(o, close)
+        body_height = max(abs(close - o), abs(close) * 0.000001)
+
+        ax.add_patch(
+            Rectangle(
+                (i - 0.3, body_low),
+                0.6,
+                body_height,
+                facecolor=color,
+                edgecolor=color
+            )
+        )
+
+    ax.axhline(
+        signal["level"],
+        color="#f39c12",
+        linestyle="--",
+        linewidth=1.5,
+        label="Swept pivot level"
+    )
+
+    ax.set_title(
+        f"OKX Futures | {symbol} | {TIMEFRAME} | {signal['side']}"
+    )
+
+    ax.set_ylabel("Price")
+    ax.set_xlabel("Recent closed candles")
+    ax.grid(alpha=0.2)
+    ax.legend()
+
+    fig.tight_layout()
+
+    path = "/tmp/okx_sfp_chart.png"
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+    return path
 
 
-def get_top_usdt_futures(exchange):
-    candidates = [
-        symbol for symbol, market in exchange.markets.items()
-        if market.get("swap")
-        and market.get("linear")
-        and market.get("quote") == "USDT"
-        and market.get("active", True)
-    ]
-    tickers = exchange.fetch_tickers()
-    ranked = []
-    for symbol in candidates:
-        ticker = tickers.get(symbol, {})
-        quote_volume = ticker.get("quoteVolume")
-        if quote_volume is None:
-            base_volume = ticker.get("baseVolume") or 0
-            last = ticker.get("last") or 0
-            quote_volume = base_volume * last
-        if quote_volume and quote_volume >= MIN_24H_QUOTE_VOLUME:
-            ranked.append((symbol, quote_volume))
+def send_alert(symbol, signal, chart_path):
+    candle = signal["candle"]
+    close_price = candle[4]
 
-    ranked.sort(key=lambda item: item[1], reverse=True)
-    return [symbol for symbol, _ in ranked[:SCAN_TOP_N]]
+    caption = (
+        f"OKX FUTURES SFP ALERT\n"
+        f"Symbol: {symbol}\n"
+        f"Timeframe: {TIMEFRAME}\n"
+        f"Signal: {signal['side']}\n"
+        f"Swept level: {signal['level']}\n"
+        f"Closed candle price: {close_price}\n"
+        f"Alert only — no order placed."
+    )
+
+    if not BOT_TOKEN or not CHAT_ID:
+        print(caption)
+        return
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+
+    with open(chart_path, "rb") as photo:
+        response = requests.post(
+            url,
+            data={
+                "chat_id": CHAT_ID,
+                "caption": caption
+            },
+            files={"photo": photo},
+            timeout=30
+        )
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error: {result}")
 
 
 def main():
-    exchange = make_exchange()
-    sent = load_sent()
-    symbols = get_top_usdt_futures(exchange)
-    print(
-        f"Binance USDT-M FUTURES scan: {TIMEFRAME}; top {SCAN_TOP_N} USDT perpetual pairs. "
-        f"Eligible markets: {len(symbols)}"
-    )
-    print("Signals only; no orders are placed.")
+    print("Connecting to OKX public swap markets...")
 
-    scanned = 0
+    exchange = ccxt.okx({
+        "enableRateLimit": True,
+        "options": {"defaultType": "swap"}
+    })
+
+    exchange.load_markets()
+
+    markets = [
+        market for market in exchange.markets.values()
+        if market.get("active")
+        and market.get("swap")
+        and market.get("linear")
+        and market.get("quote") == "USDT"
+        and market.get("settle") == "USDT"
+    ]
+
+    try:
+        tickers = exchange.fetch_tickers()
+
+        markets.sort(
+            key=lambda m: float(
+                tickers.get(m["symbol"], {}).get("quoteVolume") or 0
+            ),
+            reverse=True
+        )
+
+    except Exception as exc:
+        print(f"Volume sorting unavailable: {exc}")
+
+    markets = markets[:TOP_MARKETS]
+
+    print(f"OKX connected. Scanning {len(markets)} markets.")
+
+    state = load_state()
+    errors = 0
     alerts = 0
-    for symbol in symbols:
+
+    for index, market in enumerate(markets, start=1):
+        symbol = market["symbol"]
+
         try:
-            raw = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=OHLCV_LIMIT)
-            if len(raw) < 20:
-                continue
-
-            # Exclude the currently-forming candle; analyze only closed candles.
-            closed = raw[:-1]
-            signal = find_latest_sfp(closed, SWING_LENGTH)
-            scanned += 1
-            if not signal:
-                continue
-
-            candle_key = f"{symbol}|{TIMEFRAME}|{signal['candle_time']}|{signal['type']}"
-            if candle_key in sent:
-                continue
-
-            message = (
-                f"{signal['emoji']} LIQUIDITY GRAB / X SIGNAL\n\n"
-                f"Market: Binance USDT-M Futures\n"
-                f"Symbol: {symbol}\n"
-                f"Timeframe: {TIMEFRAME}\n"
-                f"Signal: {signal['type']}\n"
-                f"Closed candle: {utc_text(signal['candle_time'])}\n"
-                f"Close price: {signal['price']}\n"
-                f"Swept swing level: {signal['level']}\n\n"
-                "Rule: wick crossed swing level, candle closed back across it.\n"
-                "Independent scanner approximation; not the protected TradingView source."
+            candles = exchange.fetch_ohlcv(
+                symbol,
+                timeframe=TIMEFRAME,
+                limit=CANDLE_LIMIT
             )
-            telegram_send_photo(exchange, symbol, closed, signal, message)
-            sent[candle_key] = signal["candle_time"]
-            alerts += 1
-            print(f"ALERT: {symbol} {signal['type']} at {signal['price']}")
 
-        except ccxt.RateLimitExceeded as exc:
-            print(f"Rate limit on {symbol}; stopping this run safely: {exc}")
-            break
-        except (ccxt.NetworkError, ccxt.ExchangeError) as exc:
-            print(f"Exchange/network issue for {symbol}: {exc}")
+            signal = find_signal(candles)
+
+            if signal:
+                candle_time = int(signal["candle"][0])
+
+                key = (
+                    f"{symbol}|{TIMEFRAME}|"
+                    f"{signal['side']}|{candle_time}"
+                )
+
+                if not state.get(key):
+                    chart = make_chart(symbol, candles, signal)
+
+                    send_alert(symbol, signal, chart)
+
+                    state[key] = True
+                    save_state(state)
+
+                    alerts += 1
+
+                    print(f"ALERT: {symbol} {signal['side']}")
+
+                else:
+                    print(f"{symbol}: duplicate skipped")
+
+            else:
+                print(
+                    f"{index}/{len(markets)} "
+                    f"{symbol}: no signal"
+                )
+
         except Exception as exc:
-            print(f"Error on {symbol}: {exc}")
+            errors += 1
+            print(f"{symbol}: ERROR {exc}")
 
-    save_sent(sent)
-    print(f"Finished. Scanned: {scanned}; new alerts sent: {alerts}.")
+        time.sleep(0.15)
+
+    print(
+        f"Scan finished. Markets={len(markets)}, "
+        f"alerts={alerts}, errors={errors}"
+    )
 
 
 if __name__ == "__main__":
