@@ -1,45 +1,41 @@
+
 name: Liquidity Grab Scanner
 
 on:
   workflow_dispatch:
   schedule:
-    # GitHub scheduled runs use UTC. Runs every 5 minutes; timing may be delayed.
     - cron: "*/5 * * * *"
 
 permissions:
   contents: write
 
-concurrency:
-  group: liquidity-grab-scanner
-  cancel-in-progress: false
-
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install ccxt requests
+        run: |
+          pip install ccxt requests matplotlib
 
-      - name: Run one scan
+      - name: Run scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python liquidity_grab_github.py
 
-      - name: Save sent-signal state
+      - name: Save signal state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add liquidity_grab_sent.json
-          git diff --cached --quiet || git commit -m "Update scanner signal state"
+          git diff --cached --quiet || git commit -m "Update signal state"
           git push
