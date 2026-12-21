@@ -1,6 +1,6 @@
-"""Liquidity Grab / Swing Failure Pattern (SFP) scanner - Kucoin Spot.
+"""Liquidity Grab / Swing Failure Pattern (SFP) scanner - Binance USDT-M Futures.
 Alert-only: does not place trades.
-Scans the top USDT-quoted Kucoin Spot markets by 24h quote volume on 1h
+Scans the top USDT-quoted Binance USDT-M perpetual Futures markets by 24h quote volume on 1h
 closed candles. This is an independent approximation, not the protected
 TradingView indicator source.
 """
@@ -11,6 +11,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 import ccxt
+import io
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 # ---------------- CONFIG ----------------
 TIMEFRAME = "1h"
@@ -58,6 +62,41 @@ def telegram_send(message):
     if not result.get("ok"):
         raise RuntimeError(f"Telegram API error: {result}")
 
+
+
+def telegram_send_photo(exchange, symbol, candles, signal, caption):
+    """Send a simple candlestick chart with swept level and signal marker."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        raise RuntimeError("Missing Telegram secrets")
+    data = candles[-45:]
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    for i, candle in enumerate(data):
+        _, op, hi, lo, cl, _ = candle
+        color = "#16a34a" if cl >= op else "#dc2626"
+        ax.vlines(i, lo, hi, color=color, linewidth=1.2)
+        bottom, height = min(op, cl), abs(cl-op)
+        ax.add_patch(plt.Rectangle((i-0.28, bottom), 0.56, max(height, (hi-lo)*0.008),
+                                   facecolor=color, edgecolor=color, linewidth=0.8))
+    level = signal["level"]
+    ax.axhline(level, color="#f59e0b", linestyle="--", linewidth=1.5, label="Swept swing level")
+    ax.scatter([len(data)-1], [signal["price"]], color="#2563eb", marker="X", s=90, zorder=5, label="Signal candle")
+    ax.set_title(f"Binance Futures | {symbol} | {TIMEFRAME} | {signal['type']}")
+    ax.set_ylabel("Price")
+    ax.grid(alpha=0.2)
+    ax.legend(loc="best")
+    fig.tight_layout()
+    image_bytes = io.BytesIO()
+    fig.savefig(image_bytes, format="png", dpi=140)
+    plt.close(fig)
+    image_bytes.seek(0)
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    import requests
+    response = requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000]},
+                            files={"photo": ("signal_chart.png", image_bytes, "image/png")}, timeout=35)
+    response.raise_for_status()
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error: {result}")
 
 def is_pivot_high(candles, index, strength):
     if index - strength < 0 or index + strength >= len(candles):
@@ -123,22 +162,22 @@ def find_latest_sfp(candles, strength):
 
 
 def make_exchange():
-    exchange = ccxt.kucoin({
+    exchange = ccxt.binance({
         "enableRateLimit": True,
         "timeout": 20000,
-        "options": {"defaultType": "spot", "adjustForTimeDifference": True},
+        "options": {"defaultType": "future", "adjustForTimeDifference": True},
     })
     exchange.load_markets()
     return exchange
 
 
-def get_top_usdt_spot(exchange):
+def get_top_usdt_futures(exchange):
     candidates = [
         symbol for symbol, market in exchange.markets.items()
-        if market.get("spot")
+        if market.get("swap")
+        and market.get("linear")
         and market.get("quote") == "USDT"
         and market.get("active", True)
-        and not market.get("contract")
     ]
     tickers = exchange.fetch_tickers()
     ranked = []
@@ -159,9 +198,9 @@ def get_top_usdt_spot(exchange):
 def main():
     exchange = make_exchange()
     sent = load_sent()
-    symbols = get_top_usdt_spot(exchange)
+    symbols = get_top_usdt_futures(exchange)
     print(
-        f"Kucoin SPOT scan: {TIMEFRAME}; top {SCAN_TOP_N} USDT spot pairs. "
+        f"Binance USDT-M FUTURES scan: {TIMEFRAME}; top {SCAN_TOP_N} USDT perpetual pairs. "
         f"Eligible markets: {len(symbols)}"
     )
     print("Signals only; no orders are placed.")
@@ -187,7 +226,7 @@ def main():
 
             message = (
                 f"{signal['emoji']} LIQUIDITY GRAB / X SIGNAL\n\n"
-                f"Market: Kucoin Spot\n"
+                f"Market: Binance USDT-M Futures\n"
                 f"Symbol: {symbol}\n"
                 f"Timeframe: {TIMEFRAME}\n"
                 f"Signal: {signal['type']}\n"
@@ -197,7 +236,7 @@ def main():
                 "Rule: wick crossed swing level, candle closed back across it.\n"
                 "Independent scanner approximation; not the protected TradingView source."
             )
-            telegram_send(message)
+            telegram_send_photo(exchange, symbol, closed, signal, message)
             sent[candle_key] = signal["candle_time"]
             alerts += 1
             print(f"ALERT: {symbol} {signal['type']} at {signal['price']}")
